@@ -1,0 +1,102 @@
+name: Build RTL819xD Toolchain
+
+on:
+workflow_dispatch:
+
+permissions:
+contents: read
+
+jobs:
+build:
+name: Build MIPS toolchain
+runs-on: ubuntu-22.04
+timeout-minutes: 360
+
+steps:
+  - name: Checkout project
+    uses: actions/checkout@v4
+
+  - name: Install build dependencies
+    run: |
+      sudo apt-get update
+      sudo apt-get install -y \
+        build-essential \
+        gcc-multilib \
+        g++-multilib \
+        binutils \
+        bison \
+        flex \
+        gawk \
+        gettext \
+        git \
+        libncurses5-dev \
+        libssl-dev \
+        python3 \
+        rsync \
+        subversion \
+        unzip \
+        wget \
+        zlib1g-dev \
+        file
+
+  - name: Clone RTL819xD source
+    run: |
+      git clone --depth 1 \
+        https://github.com/crackcraft/openwrt-RTL819xD.git \
+        openwrt
+
+  - name: Configure RTL819xD target
+    working-directory: openwrt
+    run: |
+      {
+        echo 'CONFIG_TARGET_realtek=y'
+        echo 'CONFIG_TARGET_realtek_rtl819xd=y'
+        echo 'CONFIG_TARGET_BOARD="realtek"'
+        echo 'CONFIG_TARGET_SUBTARGET="rtl819xd"'
+      } > .config
+
+      make defconfig
+
+      echo "===== SELECTED TARGET ====="
+      grep -E '^CONFIG_TARGET_(realtek|BOARD|SUBTARGET)' .config
+
+      grep -q '^CONFIG_TARGET_realtek=y' .config
+      grep -q '^CONFIG_TARGET_realtek_rtl819xd=y' .config
+
+  - name: Build toolchain
+    working-directory: openwrt
+    run: |
+      make -j2 toolchain/install V=s 2>&1 | tee /tmp/toolchain-build.log
+
+  - name: Save build log
+    if: always()
+    uses: actions/upload-artifact@v4
+    with:
+      name: toolchain-build-log
+      path: /tmp/toolchain-build.log
+      if-no-files-found: ignore
+
+  - name: Collect toolchain
+    if: success()
+    run: |
+      mkdir -p toolchain-artifact
+
+      find openwrt/staging_dir -maxdepth 1 \
+        -type d -name 'toolchain-*' \
+        -exec cp -a {} toolchain-artifact/ \;
+
+      find toolchain-artifact -type f \
+        -name 'mips*-gcc' -o -name '*-gcc' \
+        -type f
+
+      test -n "$(find toolchain-artifact -type f -name '*-gcc' -print -quit)"
+
+      tar -czf rtl819xd-toolchain.tar.gz toolchain-artifact
+
+  - name: Upload compiled toolchain
+    if: success()
+    uses: actions/upload-artifact@v4
+    with:
+      name: rtl819xd-toolchain
+      path: rtl819xd-toolchain.tar.gz
+      retention-days: 30

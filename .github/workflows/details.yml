@@ -23,16 +23,21 @@ jobs:
           {
             echo "===== CONFIG FILES ====="
             find config -type f
-            echo "===== GCC VERSION ====="
-            cat toolchain/gcc/Config.version
-            echo "===== BINUTILS VERSION ====="
-            cat toolchain/binutils/Config.version
-            echo "===== UCLIBC VERSION ====="
-            cat toolchain/uClibc/Config.version
+
+            echo "===== TOOLCHAIN VERSION FILES ====="
+            find toolchain -type f -name 'Config.version'
+
+            echo "===== GCC CONFIGURATION ====="
+            find toolchain/gcc -maxdepth 2 -type f
+
+            echo "===== BINUTILS CONFIGURATION ====="
+            find toolchain/binutils -maxdepth 2 -type f
+
+            echo "===== UCLIBC CONFIGURATION ====="
+            find toolchain/uClibc -maxdepth 2 -type f
+
             echo "===== ARCHITECTURE SETTINGS ====="
-            grep -R -n -E 'CONFIG_ARCH=|CONFIG_ARCH_PACKAGES=|CONFIG_TARGET_ARCH=|CONFIG_ENDIAN=|CONFIG_MIPS|CONFIG_USE_UCLIBC|CONFIG_UCLIBC' config target/linux/realtek 2>/dev/null || true
-            echo "===== COMPILER SETTINGS ====="
-            grep -R -n -E 'GCC_VERSION|BINUTILS_VERSION|UCLIBC_VERSION|LIBC_VERSION' toolchain
+            grep -R -n -E 'CONFIG_ARCH=|CONFIG_ARCH_PACKAGES=|CONFIG_TARGET_ARCH=|CONFIG_ENDIAN=|CONFIG_MIPS|CONFIG_USE_UCLIBC' config target/linux/realtek 2>/dev/null || true
           } > /tmp/details.txt
           cat /tmp/details.txt
 

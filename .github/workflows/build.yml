@@ -1,0 +1,35 @@
+name: Prepare RTL819xD toolchain
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build.yml"
+
+jobs:
+  inspect:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git wget python3
+
+      - name: Get RTL819xD OpenWrt source
+        run: |
+          git clone --depth 1 https://github.com/crackcraft/openwrt-RTL819xD.git openwrt
+
+      - name: Check target and toolchain
+        run: |
+          cd openwrt
+          echo "===== TARGET ====="
+          cat target/linux/realtek/Makefile
+          echo "===== RTL819xD ====="
+          cat target/linux/realtek/rtl819xd/target.mk
+          echo "===== TOOLCHAIN CONTENTS ====="
+          find toolchain -maxdepth 3 -type f | head -80
+          echo "===== BUILD SYSTEM VERSION ====="
+          git log -1 --oneline

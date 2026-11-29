@@ -30,12 +30,14 @@ jobs:
       - name: Configure RTL819xD
         working-directory: openwrt
         run: |
+          printf '#!/bin/sh\n. "$TOPDIR/include/site/mips-openwrt-linux-uclibc"\n' > include/site/rlx-openwrt-linux-uclibc
+
           echo 'CONFIG_TARGET_realtek=y' > .config
           echo 'CONFIG_TARGET_realtek_rtl819xd=y' >> .config
           echo 'CONFIG_TARGET_BOARD="realtek"' >> .config
           echo 'CONFIG_TARGET_SUBTARGET="rtl819xd"' >> .config
-          make defconfig
 
+          make defconfig
           grep -E 'CONFIG_TARGET_(realtek|BOARD|SUBTARGET)' .config
 
       - name: Compile toolchain

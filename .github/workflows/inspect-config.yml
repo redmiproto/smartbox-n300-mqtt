@@ -1,0 +1,48 @@
+name: Inspect RTL819xD build configuration
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/details.yml"
+
+jobs:
+  inspect:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Get source
+        run: |
+          git clone --depth 1 https://github.com/crackcraft/openwrt-RTL819xD.git openwrt
+
+      - name: Inspect compiler configuration
+        run: |
+          cd openwrt
+          {
+            echo "===== CONFIG FILES ====="
+            find config -type f 2>/dev/null || true
+
+            echo "===== TOOLCHAIN VERSION FILES ====="
+            find toolchain -type f -name 'Config.version'
+
+            echo "===== GCC CONFIGURATION ====="
+            find toolchain/gcc -maxdepth 2 -type f
+
+            echo "===== BINUTILS CONFIGURATION ====="
+            find toolchain/binutils -maxdepth 2 -type f
+
+            echo "===== UCLIBC CONFIGURATION ====="
+            find toolchain/uClibc -maxdepth 2 -type f
+
+            echo "===== ARCHITECTURE SETTINGS ====="
+            grep -R -n -E 'CONFIG_ARCH=|CONFIG_ARCH_PACKAGES=|CONFIG_TARGET_ARCH=|CONFIG_ENDIAN=|CONFIG_MIPS|CONFIG_USE_UCLIBC' config target/linux/realtek 2>/dev/null || true
+          } > /tmp/details.txt
+          cat /tmp/details.txt
+
+      - name: Save report
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtl819xd-build-details
+          path: /tmp/details.txt

@@ -27,28 +27,11 @@ jobs:
             https://github.com/crackcraft/openwrt-RTL819xD.git \
             openwrt
 
-      - name: Patch CMake for GCC 11
-        run: |
-          mkdir -p openwrt/tools/cmake/patches
-
-          cat > openwrt/tools/cmake/patches/100-gcc11-fragmentcompare.patch <<'PATCH'
---- a/Source/CTest/cmCTestBuildHandler.cxx
-+++ b/Source/CTest/cmCTestBuildHandler.cxx
-@@ -533,7 +533,7 @@
-   FragmentCompare(cmFileTimeComparison* ftc): FTC(ftc) {}
-   FragmentCompare(): FTC(0) {}
--  bool operator()(std::string const& l, std::string const& r)
-+  bool operator()(std::string const& l, std::string const& r) const
-     {
-     // Order files by modification time.  Use lexicographic order
-     // among files with the same time.
-PATCH
-
-          test -s openwrt/tools/cmake/patches/100-gcc11-fragmentcompare.patch
-
       - name: Configure RTL819xD
         working-directory: openwrt
         run: |
+          set -e
+
           printf '#!/bin/sh\n. "$TOPDIR/include/site/mips-openwrt-linux-uclibc"\n' > include/site/rlx-openwrt-linux-uclibc
 
           echo 'CONFIG_TARGET_realtek=y' > .config
@@ -57,7 +40,53 @@ PATCH
           echo 'CONFIG_TARGET_SUBTARGET="rtl819xd"' >> .config
 
           make defconfig
+
           grep -E 'CONFIG_TARGET_(realtek|BOARD|SUBTARGET)' .config
+
+      - name: Prepare and patch CMake
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+
+          make tools/cmake/prepare V=s 2>&1 | tee /tmp/cmake-prepare.log
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = Path(
+              "build_dir/host/cmake-2.8.12.2/Source/CTest/cmCTestBuildHandler.cxx"
+          )
+
+          if not source.is_file():
+              raise SystemExit(
+                  "ERROR: CMake source file was not found: " + str(source)
+              )
+
+          content = source.read_text()
+
+          old = "bool operator()(std::string const& l, std::string const& r)"
+          new = old + " const"
+
+          count = content.count(old)
+
+          if count != 1:
+              raise SystemExit(
+                  "ERROR: Expected exactly one FragmentCompare operator, found "
+                  + str(count)
+              )
+
+          content = content.replace(old, new, 1)
+          source.write_text(content)
+
+          check = source.read_text()
+
+          if new not in check:
+              raise SystemExit("ERROR: CMake patch verification failed")
+
+          print("SUCCESS: FragmentCompare operator patched.")
+          print("Verified declaration:")
+          print(new)
+          PY
 
       - name: Compile toolchain
         working-directory: openwrt
@@ -65,21 +94,28 @@ PATCH
           set -o pipefail
           make -j2 toolchain/install V=s 2>&1 | tee /tmp/build.log
 
-      - name: Upload build log
+      - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: toolchain-build-log
-          path: /tmp/build.log
+          name: toolchain-build-logs
+          path: /tmp/*.log
           if-no-files-found: ignore
+          retention-days: 30
 
       - name: Package toolchain
         if: success()
         run: |
+          set -e
+
           mkdir -p toolchain-artifact
+
           find openwrt/staging_dir -maxdepth 1 \
             -type d -name 'toolchain-*' \
             -exec cp -a {} toolchain-artifact/ \;
+
+          test "$(find toolchain-artifact -mindepth 1 | wc -l)" -gt 0
+
           tar -czf rtl819xd-toolchain.tar.gz toolchain-artifact
 
       - name: Upload toolchain

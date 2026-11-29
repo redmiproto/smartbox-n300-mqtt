@@ -27,6 +27,25 @@ jobs:
             https://github.com/crackcraft/openwrt-RTL819xD.git \
             openwrt
 
+      - name: Patch CMake for GCC 11
+        run: |
+          mkdir -p openwrt/tools/cmake/patches
+
+          cat > openwrt/tools/cmake/patches/100-gcc11-fragmentcompare.patch <<'PATCH'
+--- a/Source/CTest/cmCTestBuildHandler.cxx
++++ b/Source/CTest/cmCTestBuildHandler.cxx
+@@ -533,7 +533,7 @@
+   FragmentCompare(cmFileTimeComparison* ftc): FTC(ftc) {}
+   FragmentCompare(): FTC(0) {}
+-  bool operator()(std::string const& l, std::string const& r)
++  bool operator()(std::string const& l, std::string const& r) const
+     {
+     // Order files by modification time.  Use lexicographic order
+     // among files with the same time.
+PATCH
+
+          test -s openwrt/tools/cmake/patches/100-gcc11-fragmentcompare.patch
+
       - name: Configure RTL819xD
         working-directory: openwrt
         run: |

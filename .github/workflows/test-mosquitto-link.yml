@@ -1,0 +1,219 @@
+name: Test MQTT Client Cross Compilation
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Install dependencies
+        run: |
+          set -e
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y \
+            libc6:i386 \
+            zlib1g:i386 \
+            xz-utils \
+            file \
+            binutils \
+            curl \
+            tar
+
+      - name: Download Realtek RSDK
+        run: |
+          set -euo pipefail
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          URL="https://github.com/bol-van/build/raw/refs/heads/master/${DIR}.txz"
+
+          mkdir -p "$HOME/tools"
+
+          curl -fL --retry 3 "$URL" -o /tmp/rsdk.txz
+
+          xz -t /tmp/rsdk.txz
+          tar -xJf /tmp/rsdk.txz -C "$HOME/tools"
+
+          test -x "$HOME/tools/$DIR/bin/mips-linux-gcc"
+
+      - name: Download Mosquitto library and headers
+        run: |
+          set -euo pipefail
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          RSDK="$HOME/tools/$DIR"
+
+          mkdir -p /tmp/mosq-ipk
+          mkdir -p /tmp/target-root
+
+          echo "===== DOWNLOAD TARGET LIBRARY ====="
+
+          URL="https://raw.githubusercontent.com/Vyacheslav-S/packages-openwrt-rtk819/main/packages/packages/libmosquitto_1.3.5-1_realtek.ipk"
+
+          curl -fL --retry 3 "$URL" \
+            -o /tmp/libmosquitto.ipk
+
+          echo "===== VERIFY PACKAGE HASH ====="
+
+          echo "0a27b8b9cf89fa7f3eefa4fc18c83ee422f9801fc6ebfca13b67400cb71f8cac  /tmp/libmosquitto.ipk" \
+            | sha256sum -c -
+
+          echo "===== EXTRACT IPK ====="
+
+          cd /tmp/mosq-ipk
+          ar x /tmp/libmosquitto.ipk
+
+          tar -xzf data.tar.gz -C /tmp/target-root
+
+          echo "===== FIND LIBRARY ====="
+
+          find /tmp/target-root -name 'libmosquitto.so*' -ls
+
+          LIB=$(find /tmp/target-root \
+            -type f -name 'libmosquitto.so*' | head -n 1)
+
+          test -n "$LIB"
+
+          cp "$LIB" "$RSDK/lib/libmosquitto.so.1"
+
+          ln -sf libmosquitto.so.1 \
+            "$RSDK/lib/libmosquitto.so"
+
+          echo "===== DOWNLOAD MOSQUITTO 1.3.5 SOURCE ====="
+
+          curl -fL --retry 3 \
+            https://mosquitto.org/files/source/mosquitto-1.3.5.tar.gz \
+            -o /tmp/mosquitto.tar.gz
+
+          tar -xzf /tmp/mosquitto.tar.gz -C /tmp
+
+          test -f /tmp/mosquitto-1.3.5/lib/mosquitto.h
+
+          echo "===== PREPARATION COMPLETE ====="
+
+      - name: Compile MQTT test client
+        run: |
+          set -euo pipefail
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          RSDK="$HOME/tools/$DIR"
+
+          export PATH="$RSDK/bin:$PATH"
+          export STAGING_DIR="$RSDK"
+
+          {
+            echo "===== COMPILER ====="
+            mips-linux-gcc -dumpmachine
+
+            echo
+            echo "===== LIBRARY ====="
+            readelf -h "$RSDK/lib/libmosquitto.so.1"
+            readelf -d "$RSDK/lib/libmosquitto.so.1"
+
+            echo
+            echo "===== CREATE MQTT TEST CLIENT ====="
+
+            cat > mqtt-test.c <<'EOF'
+          #include <stdio.h>
+          #include <mosquitto.h>
+
+          int main(void)
+          {
+              struct mosquitto *mosq;
+              int rc;
+
+              rc = mosquitto_lib_init();
+
+              if(rc != MOSQ_ERR_SUCCESS) {
+                  return 1;
+              }
+
+              mosq = mosquitto_new(
+                  "n300-build-test",
+                  true,
+                  NULL
+              );
+
+              if(!mosq) {
+                  mosquitto_lib_cleanup();
+                  return 2;
+              }
+
+              rc = mosquitto_username_pw_set(
+                  mosq,
+                  "n300",
+                  "compile-only-placeholder"
+              );
+
+              if(rc == MOSQ_ERR_SUCCESS) {
+                  rc = mosquitto_tls_set(
+                      mosq,
+                      "/etc/ssl/certs/emqxsl-ca.crt",
+                      NULL,
+                      NULL,
+                      NULL,
+                      NULL
+                  );
+              }
+
+              mosquitto_destroy(mosq);
+              mosquitto_lib_cleanup();
+
+              return rc == MOSQ_ERR_SUCCESS ? 0 : 3;
+          }
+          EOF
+
+            echo
+            echo "===== COMPILE AND LINK ====="
+
+            mips-linux-gcc \
+              -std=gnu99 \
+              -march=5281 \
+              -Os \
+              -pipe \
+              -I /tmp/mosquitto-1.3.5/lib \
+              -L "$RSDK/lib" \
+              -Wl,-rpath-link,"$RSDK/lib" \
+              -Wl,-rpath,/usr/lib \
+              -o mqtt-test \
+              mqtt-test.c \
+              -lmosquitto
+
+            echo
+            echo "===== EXECUTABLE TYPE ====="
+            file mqtt-test
+
+            echo
+            echo "===== ELF HEADER ====="
+            readelf -h mqtt-test
+
+            echo
+            echo "===== ELF INTERPRETER ====="
+            readelf -l mqtt-test
+
+            echo
+            echo "===== REQUIRED LIBRARIES ====="
+            readelf -d mqtt-test
+
+            echo
+            echo "===== MOSQUITTO SYMBOLS ====="
+            readelf -Ws mqtt-test | grep mosquitto
+
+            echo
+            echo "===== BUILD SUCCESSFUL ====="
+
+          } 2>&1 | tee mqtt-build.log
+
+      - name: Upload build results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mqtt-cross-build
+          path: |
+            mqtt-build.log
+            mqtt-test
+          if-no-files-found: ignore
+          retention-days: 30

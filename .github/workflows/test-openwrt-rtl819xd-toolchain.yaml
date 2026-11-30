@@ -1,0 +1,248 @@
+name: Test OpenWrt RTL819xD toolchain
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_ref:
+        description: "OpenWrt RTL819xD branch, tag, or commit"
+        required: true
+        default: "master"
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+
+    env:
+      OPENWRT_REPO: https://github.com/crackcraft/openwrt-RTL819xD.git
+      RSDK_DIR: rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+      RSDK_URL_BASE: https://github.com/bol-van/build/raw/refs/heads/master
+
+    steps:
+      - name: Install host prerequisites
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bison flex gawk gettext git \
+            libncurses-dev libssl-dev python3 rsync \
+            unzip wget curl file xz-utils perl tar zlib1g-dev
+
+      - name: Clone OpenWrt RTL819xD
+        shell: bash
+        env:
+          OPENWRT_REF: ${{ inputs.openwrt_ref }}
+        run: |
+          set -euxo pipefail
+          git clone "$OPENWRT_REPO" openwrt
+          git -C openwrt checkout "$OPENWRT_REF"
+
+          {
+            echo "OpenWrt requested ref: $OPENWRT_REF"
+            echo "OpenWrt resolved commit: $(git -C openwrt rev-parse HEAD)"
+            echo "OpenWrt commit date: $(git -C openwrt show -s --format=%cI HEAD)"
+            echo "OpenWrt subject: $(git -C openwrt show -s --format=%s HEAD)"
+          } | tee openwrt-revision.txt
+
+          grep -nE 'RELEASE|VERSION' \
+            openwrt/include/toplevel.mk \
+            openwrt/include/version.mk || true
+
+          grep -nE \
+            'CONFIG_(EXTERNAL_TOOLCHAIN|TARGET_NAME|TOOLCHAIN_PREFIX|TOOLCHAIN_ROOT|TOOLCHAIN_LIBC|TOOLCHAIN_BIN_PATH|TOOLCHAIN_INC_PATH|TOOLCHAIN_LIB_PATH|TARGET_OPTIMIZATION)=' \
+            openwrt/rtk_deconfig/defconfig_rtl819xd \
+            | tee defconfig-toolchain-settings.txt
+
+      - name: Download and unpack RSDK
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          mkdir -p "$GITHUB_WORKSPACE/openwrt/staging_dir"
+
+          curl -fL \
+            "$RSDK_URL_BASE/$RSDK_DIR.txz" \
+            -o "$RUNNER_TEMP/$RSDK_DIR.txz"
+
+          tar -tJf "$RUNNER_TEMP/$RSDK_DIR.txz" \
+            | head -40 \
+            | tee rsdk-archive-layout.txt
+
+          tar -xJf "$RUNNER_TEMP/$RSDK_DIR.txz" \
+            -C "$GITHUB_WORKSPACE/openwrt/staging_dir"
+
+          test -d "$GITHUB_WORKSPACE/openwrt/staging_dir/$RSDK_DIR"
+
+          echo "RSDK_ROOT=$GITHUB_WORKSPACE/openwrt/staging_dir/$RSDK_DIR" \
+            >> "$GITHUB_ENV"
+
+      - name: Inspect RSDK executable names and runtime
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          {
+            echo "=== RSDK bin directory ==="
+            ls -la "$RSDK_ROOT/bin"
+
+            echo "=== expected OpenWrt prefix: rsdk-linux- ==="
+
+            for tool in gcc ar ranlib nm readelf strip; do
+              if [ -x "$RSDK_ROOT/bin/rsdk-linux-$tool" ]; then
+                echo "FOUND rsdk-linux-$tool"
+              else
+                echo "MISSING rsdk-linux-$tool"
+              fi
+            done
+
+            echo "=== known RSDK prefix: mips-linux- ==="
+
+            for tool in gcc ar ranlib nm readelf strip; do
+              if [ -x "$RSDK_ROOT/bin/mips-linux-$tool" ]; then
+                echo "FOUND mips-linux-$tool"
+              else
+                echo "MISSING mips-linux-$tool"
+              fi
+            done
+
+            echo "=== compiler runtime dependencies ==="
+
+            if [ -x "$RSDK_ROOT/bin/mips-linux-gcc" ]; then
+              file "$RSDK_ROOT/bin/mips-linux-gcc"
+              ldd "$RSDK_ROOT/bin/mips-linux-gcc" || true
+
+              "$RSDK_ROOT/bin/mips-linux-gcc" -dumpmachine
+              "$RSDK_ROOT/bin/mips-linux-gcc" --version | head -3
+            fi
+
+          } 2>&1 | tee rsdk-tools.log
+
+      - name: Test the actual RSDK compiler output
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          GCC="$RSDK_ROOT/bin/mips-linux-gcc"
+          test -x "$GCC"
+
+          cat > "$RUNNER_TEMP/abi-check.c" <<'EOF'
+          int main(void) { return 0; }
+          EOF
+
+          "$GCC" \
+            -Os \
+            -march=5281 \
+            -mabi=32 \
+            -EB \
+            "$RUNNER_TEMP/abi-check.c" \
+            -o "$RUNNER_TEMP/abi-check.elf"
+
+          file "$RUNNER_TEMP/abi-check.elf" \
+            | tee rsdk-elf-file.txt
+
+          readelf -h "$RUNNER_TEMP/abi-check.elf" \
+            | tee rsdk-elf-header.txt
+
+          readelf -h "$RUNNER_TEMP/abi-check.elf" \
+            | grep -q 'Class:.*ELF32'
+
+          readelf -h "$RUNNER_TEMP/abi-check.elf" \
+            | grep -q 'Data:.*big endian'
+
+          readelf -h "$RUNNER_TEMP/abi-check.elf" \
+            | grep -q 'Machine:.*MIPS'
+
+      - name: Prepare OpenWrt configuration
+        shell: bash
+        working-directory: openwrt
+        run: |
+          set -euxo pipefail
+
+          cp rtk_deconfig/defconfig_rtl819xd .config
+
+          make defconfig V=s \
+            2>&1 | tee "$GITHUB_WORKSPACE/openwrt-defconfig.log"
+
+          grep -E \
+            '^CONFIG_(TARGET_realtek|TARGET_realtek_rtl819xd|BIG_ENDIAN|EXTERNAL_TOOLCHAIN|TARGET_NAME|TOOLCHAIN_PREFIX|TOOLCHAIN_ROOT|TOOLCHAIN_LIBC|TOOLCHAIN_BIN_PATH|TOOLCHAIN_INC_PATH|TOOLCHAIN_LIB_PATH|TARGET_OPTIMIZATION)=' \
+            .config \
+            | tee "$GITHUB_WORKSPACE/openwrt-final-config.txt"
+
+      - name: Inspect OpenWrt tool variables without building packages
+        shell: bash
+        working-directory: openwrt
+        run: |
+          set -euxo pipefail
+
+          make -pn \
+            > "$GITHUB_WORKSPACE/openwrt-make-database.txt" 2>&1 || true
+
+          {
+            echo "=== toolchain configuration ==="
+
+            grep -E \
+              '^(CONFIG_(EXTERNAL_TOOLCHAIN|TARGET_NAME|TOOLCHAIN_PREFIX|TOOLCHAIN_ROOT|TOOLCHAIN_LIBC)|TARGET_(CC|AR|RANLIB|CFLAGS|CPPFLAGS|LDFLAGS))[[:space:]:?+]*[=:]' \
+              "$GITHUB_WORKSPACE/openwrt-make-database.txt" || true
+
+            echo "=== relevant rules.mk definitions ==="
+
+            grep -nE \
+              'TARGET_CONFIGURE_OPTS|TARGET_CC|TARGET_AR|TARGET_RANLIB|TARGET_CFLAGS|TARGET_CPPFLAGS|TARGET_LDFLAGS|TOOLCHAIN_PREFIX|TOOLCHAIN_ROOT' \
+              rules.mk \
+              include/package-defaults.mk \
+              toolchain/wrapper/Makefile || true
+
+            echo "=== expected compiler paths from .config ==="
+
+            PREFIX="$(sed -n 's/^CONFIG_TOOLCHAIN_PREFIX="\(.*\)"/\1/p' .config)"
+            ROOT="$(sed -n 's/^CONFIG_TOOLCHAIN_ROOT="\(.*\)"/\1/p' .config)"
+
+            echo "TOOLCHAIN_PREFIX=$PREFIX"
+            echo "TOOLCHAIN_ROOT=$ROOT"
+
+            echo "Resolved expected compiler:"
+            echo "$GITHUB_WORKSPACE/openwrt/staging_dir/$RSDK_DIR/bin/${PREFIX}gcc"
+
+            if [ -x "$GITHUB_WORKSPACE/openwrt/staging_dir/$RSDK_DIR/bin/${PREFIX}gcc" ]; then
+              echo "Expected OpenWrt compiler exists."
+            else
+              echo "Expected OpenWrt compiler is MISSING."
+            fi
+
+          } 2>&1 | tee "$GITHUB_WORKSPACE/openwrt-toolchain-analysis.log"
+
+      - name: Save diagnostic summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "OpenWrt RTL819xD toolchain diagnostic"
+            echo "Workflow did not build the kernel, firmware, or Mosquitto."
+            echo "The requested OpenWrt ref and resolved commit are in openwrt-revision.txt."
+            echo "RSDK compiler ABI test is in rsdk-elf-header.txt."
+            echo "OpenWrt config and toolchain analysis are in openwrt-final-config.txt and openwrt-toolchain-analysis.log."
+          } > diagnostic-summary.txt
+
+      - name: Upload diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-rtl819xd-toolchain-diagnostics
+          path: |
+            openwrt-revision.txt
+            defconfig-toolchain-settings.txt
+            rsdk-archive-layout.txt
+            rsdk-tools.log
+            rsdk-elf-file.txt
+            rsdk-elf-header.txt
+            openwrt-defconfig.log
+            openwrt-final-config.txt
+            openwrt-make-database.txt
+            openwrt-toolchain-analysis.log
+            diagnostic-summary.txt
+          if-no-files-found: warn
+          retention-days: 14

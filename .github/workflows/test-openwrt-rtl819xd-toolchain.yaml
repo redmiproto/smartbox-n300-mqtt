@@ -69,7 +69,7 @@ jobs:
             -o "$RUNNER_TEMP/$RSDK_DIR.txz"
 
           tar -tJf "$RUNNER_TEMP/$RSDK_DIR.txz" \
-            | head -40 \
+            | sed -n '1,40p' \
             | tee rsdk-archive-layout.txt
 
           tar -xJf "$RUNNER_TEMP/$RSDK_DIR.txz" \

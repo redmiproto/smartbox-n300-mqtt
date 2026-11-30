@@ -1,0 +1,475 @@
+name: Test MQTT Client Cross Compilation V3
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Initialize build log
+        shell: bash
+        run: |
+          : > mqtt-build.log
+          echo "===== WORKFLOW START =====" | tee -a mqtt-build.log
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a mqtt-build.log) 2>&1
+
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y \
+            libc6:i386 \
+            zlib1g:i386 \
+            xz-utils \
+            file \
+            binutils \
+            curl \
+            tar
+
+      - name: Download Realtek RSDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a mqtt-build.log) 2>&1
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          URL="https://github.com/bol-van/build/raw/refs/heads/master/${DIR}.txz"
+
+          mkdir -p "$HOME/tools"
+          curl -fL --retry 3 "$URL" -o /tmp/rsdk.txz
+
+          xz -t /tmp/rsdk.txz
+          tar -xJf /tmp/rsdk.txz -C "$HOME/tools"
+
+          test -x "$HOME/tools/$DIR/bin/mips-linux-gcc"
+
+      - name: Download Mosquitto library and headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee -a mqtt-build.log) 2>&1
+
+          mkdir -p /tmp/mosq-ipk /tmp/target-root
+
+          echo "===== DOWNLOAD TARGET LIBRARY PACKAGE ====="
+          URL="https://raw.githubusercontent.com/Vyacheslav-S/packages-openwrt-rtk819/main/packages/packages/libmosquitto_1.3.5-1_realtek.ipk"
+          curl -fL --retry 3 "$URL" -o /tmp/libmosquitto.ipk
+
+          echo "===== VERIFY PACKAGE HASH ====="
+          echo "0a27b8b9cf89fa7f3eefa4fc18c83ee422f9801fc6ebfca13b67400cb71f8cac  /tmp/libmosquitto.ipk" \
+            | sha256sum -c -
+
+          echo "===== EXTRACT OUTER IPK ====="
+          tar -xzf /tmp/libmosquitto.ipk -C /tmp/mosq-ipk
+          ls -lh /tmp/mosq-ipk/
+          test -f /tmp/mosq-ipk/data.tar.gz
+
+          echo "===== EXTRACT LIBRARY ====="
+          tar -xzf /tmp/mosq-ipk/data.tar.gz -C /tmp/target-root
+          find /tmp/target-root -name 'libmosquitto.so*' -ls
+
+          # Record the package's libmosquitto.so.1 path for the diagnostics.
+          LIB=$(find /tmp/target-root -name 'libmosquitto.so.1' -print -quit)
+          test -n "$LIB"
+          echo "$LIB" > /tmp/libmosquitto-source-path
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          RSDK="$HOME/tools/$DIR"
+
+          cp "$LIB" "$RSDK/lib/libmosquitto.so.1"
+          ln -sf libmosquitto.so.1 "$RSDK/lib/libmosquitto.so"
+
+          echo "===== DOWNLOAD MOSQUITTO 1.3.5 SOURCE HEADERS ====="
+          curl -fL --retry 3 \
+            https://mosquitto.org/files/source/mosquitto-1.3.5.tar.gz \
+            -o /tmp/mosquitto.tar.gz
+          tar -xzf /tmp/mosquitto.tar.gz -C /tmp
+          test -f /tmp/mosquitto-1.3.5/lib/mosquitto.h
+
+      - name: Diagnose library and compile MQTT test client
+        shell: bash
+        run: |
+          set -uo pipefail
+          exec > >(tee -a mqtt-build.log) 2>&1
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          RSDK="$HOME/tools/$DIR"
+          SOURCE_LIB=""
+          RSDK_LIB="$RSDK/lib/libmosquitto.so.1"
+          LINK_RC=127
+          NM="$RSDK/bin/mips-linux-nm"
+
+          export PATH="$RSDK/bin:$PATH"
+          export STAGING_DIR="$RSDK"
+
+          log_tool_missing() {
+            echo "DIAGNOSTIC TOOL MISSING: $1"
+          }
+
+          inspect_library() {
+            local label="$1"
+            local lib="$2"
+
+            echo
+            echo "===== LIBRARY: $label ====="
+            echo "Path: $lib"
+
+            if [ ! -e "$lib" ]; then
+              echo "LIBRARY MISSING: $lib"
+              return 0
+            fi
+
+            if command -v stat >/dev/null 2>&1; then
+              stat -c 'Size: %s bytes' "$lib" 2>&1 || echo "stat failed for $lib"
+            else
+              log_tool_missing stat
+            fi
+
+            if command -v file >/dev/null 2>&1; then
+              file "$lib" 2>&1 || echo "file failed for $lib"
+            else
+              log_tool_missing file
+            fi
+
+            if command -v readelf >/dev/null 2>&1; then
+              echo "--- ELF Header ---"
+              readelf -h "$lib" 2>&1 || echo "readelf -h failed for $lib"
+
+              echo "--- ELF Attributes ---"
+              readelf -A "$lib" 2>&1 || echo "readelf -A failed for $lib"
+
+              echo "--- Dynamic Section and NEEDED entries ---"
+              readelf -d "$lib" 2>&1 || echo "readelf -d failed for $lib"
+
+              echo "--- Dynamic Symbols (readelf --dyn-syms) ---"
+              readelf --dyn-syms --wide "$lib" 2>&1 \
+                || echo "readelf --dyn-syms failed for $lib"
+            else
+              log_tool_missing readelf
+            fi
+
+            echo "--- Exported Dynamic Symbols (mips-linux-nm) ---"
+            if [ -x "$NM" ]; then
+              "$NM" -D --defined-only "$lib" 2>&1 \
+                || echo "mips-linux-nm -D --defined-only failed for $lib"
+            else
+              log_tool_missing "$NM"
+            fi
+          }
+
+          check_readelf_symbol() {
+            local label="$1"
+            local lib="$2"
+            local symbol="$3"
+
+            echo
+            echo "SYMBOL CHECK [readelf] $label: $symbol"
+
+            if [ ! -e "$lib" ]; then
+              echo "NOT CHECKED: library missing: $lib"
+              return 0
+            fi
+
+            if ! command -v readelf >/dev/null 2>&1; then
+              log_tool_missing readelf
+              return 0
+            fi
+
+            if readelf --dyn-syms --wide "$lib" 2>&1 \
+              | awk -v sym="$symbol" \
+                  'NF >= 8 && $7 != "UND" && ($NF == sym || $NF ~ ("^" sym "@")) { print; found=1 } END { exit !found }'; then
+              echo "PRESENT in $label: $symbol"
+            else
+              echo "MISSING or unreadable in $label: $symbol"
+            fi
+          }
+
+          check_nm_symbol() {
+            local label="$1"
+            local lib="$2"
+            local symbol="$3"
+
+            echo
+            echo "SYMBOL CHECK [mips-linux-nm] $label: $symbol"
+
+            if [ ! -e "$lib" ]; then
+              echo "NOT CHECKED: library missing: $lib"
+              return 0
+            fi
+
+            if [ ! -x "$NM" ]; then
+              log_tool_missing "$NM"
+              return 0
+            fi
+
+            if "$NM" -D --defined-only "$lib" 2>&1 \
+              | awk -v sym="$symbol" \
+                  '$NF == sym || $NF ~ ("^" sym "@") { print; found=1 } END { exit !found }'; then
+              echo "PRESENT in $label: $symbol"
+            else
+              echo "MISSING or unreadable in $label: $symbol"
+            fi
+          }
+
+          check_readlink() {
+            local path="$1"
+
+            echo
+            echo "READLINK CHECK: $path"
+
+            if ! command -v readlink >/dev/null 2>&1; then
+              log_tool_missing readlink
+              return 0
+            fi
+
+            if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+              echo "PATH MISSING: $path"
+              return 0
+            fi
+
+            readlink -f "$path" 2>&1 || echo "readlink -f failed for $path"
+          }
+
+          compare_library_hashes() {
+            local original="$1"
+            local copied="$2"
+            local original_hash
+            local copied_hash
+
+            echo
+            echo "===== COMPARE ORIGINAL AND COPIED LIBRARY SHA256 ====="
+            echo "Original extracted library: $original"
+            echo "RSDK copied library: $copied"
+
+            if ! command -v sha256sum >/dev/null 2>&1; then
+              log_tool_missing sha256sum
+              return 0
+            fi
+
+            if [ ! -e "$original" ]; then
+              echo "HASH NOT CHECKED: original library missing: $original"
+              return 0
+            fi
+
+            if [ ! -e "$copied" ]; then
+              echo "HASH NOT CHECKED: copied library missing: $copied"
+              return 0
+            fi
+
+            original_hash=$(sha256sum "$original" 2>&1)
+            if [ "$?" -ne 0 ]; then
+              echo "Could not hash original library: $original_hash"
+              return 0
+            fi
+            original_hash="${original_hash%% *}"
+
+            copied_hash=$(sha256sum "$copied" 2>&1)
+            if [ "$?" -ne 0 ]; then
+              echo "Could not hash copied library: $copied_hash"
+              return 0
+            fi
+            copied_hash="${copied_hash%% *}"
+
+            echo "Original SHA256: $original_hash"
+            echo "Copied SHA256:   $copied_hash"
+
+            if [ "$original_hash" = "$copied_hash" ]; then
+              echo "SHA256 MATCH"
+            else
+              echo "SHA256 MISMATCH"
+            fi
+          }
+
+          echo "===== TARGET AND TOOLCHAIN ====="
+          if command -v mips-linux-gcc >/dev/null 2>&1; then
+            mips-linux-gcc -dumpmachine 2>&1 || echo "compiler target query failed"
+            mips-linux-gcc --version 2>&1 || echo "compiler version query failed"
+          else
+            log_tool_missing mips-linux-gcc
+          fi
+
+          if [ -x "$NM" ]; then
+            "$NM" --version 2>&1 || echo "mips-linux-nm version query failed"
+          else
+            log_tool_missing "$NM"
+          fi
+
+          if [ -f /tmp/libmosquitto-source-path ]; then
+            SOURCE_LIB=$(cat /tmp/libmosquitto-source-path)
+          else
+            echo "SOURCE LIBRARY PATH FILE MISSING: /tmp/libmosquitto-source-path"
+          fi
+
+          inspect_library "extracted package library" "$SOURCE_LIB"
+          inspect_library "library copied into RSDK" "$RSDK_LIB"
+
+          echo
+          echo "===== LIBRARY SYMLINK RESOLUTION ====="
+          check_readlink "$RSDK/lib/libmosquitto.so"
+          check_readlink "$RSDK/lib/libmosquitto.so.1"
+
+          compare_library_hashes "$SOURCE_LIB" "$RSDK_LIB"
+
+          REQUIRED_SYMBOLS=(
+            mosquitto_lib_init
+            mosquitto_new
+            mosquitto_username_pw_set
+            mosquitto_tls_set
+            mosquitto_destroy
+          )
+
+          echo
+          echo "===== REQUIRED SYMBOL CHECKS: ORIGINAL AND RSDK COPY ====="
+          for symbol in "${REQUIRED_SYMBOLS[@]}"; do
+            check_readelf_symbol "extracted package library" "$SOURCE_LIB" "$symbol"
+            check_nm_symbol "extracted package library" "$SOURCE_LIB" "$symbol"
+            check_readelf_symbol "RSDK copy" "$RSDK_LIB" "$symbol"
+            check_nm_symbol "RSDK copy" "$RSDK_LIB" "$symbol"
+          done
+
+          # The last run also reported this missing reference; check it without
+          # changing the MQTT test source.
+          echo
+          echo "===== ADDITIONAL SYMBOL CHECK FROM LAST RUN ====="
+          check_readelf_symbol "extracted package library" "$SOURCE_LIB" "mosquitto_lib_cleanup"
+          check_nm_symbol "extracted package library" "$SOURCE_LIB" "mosquitto_lib_cleanup"
+          check_readelf_symbol "RSDK copy" "$RSDK_LIB" "mosquitto_lib_cleanup"
+          check_nm_symbol "RSDK copy" "$RSDK_LIB" "mosquitto_lib_cleanup"
+
+          echo
+          echo "===== CREATE MQTT TEST CLIENT (UNCHANGED) ====="
+          cat > mqtt-test.c <<'EOF'
+          #include <stdio.h>
+          #include <mosquitto.h>
+
+          int main(void)
+          {
+              struct mosquitto *mosq;
+              int rc;
+
+              rc = mosquitto_lib_init();
+
+              if(rc != MOSQ_ERR_SUCCESS) {
+                  return 1;
+              }
+
+              mosq = mosquitto_new(
+                  "n300-build-test",
+                  true,
+                  NULL
+              );
+
+              if(!mosq) {
+                  mosquitto_lib_cleanup();
+                  return 2;
+              }
+
+              rc = mosquitto_username_pw_set(
+                  mosq,
+                  "n300",
+                  "compile-only-placeholder"
+              );
+
+              if(rc == MOSQ_ERR_SUCCESS) {
+                  rc = mosquitto_tls_set(
+                      mosq,
+                      "/etc/ssl/certs/emqxsl-ca.crt",
+                      NULL,
+                      NULL,
+                      NULL,
+                      NULL
+                  );
+              }
+
+              mosquitto_destroy(mosq);
+              mosquitto_lib_cleanup();
+
+              return rc == MOSQ_ERR_SUCCESS ? 0 : 3;
+          }
+          EOF
+
+          echo
+          echo "===== COMPILE AND LINK; -Wl,-t LOGS THE SELECTED LIBRARY ====="
+          if command -v mips-linux-gcc >/dev/null 2>&1; then
+            set +e
+            mips-linux-gcc \
+              -std=gnu99 \
+              -march=5281 \
+              -Os \
+              -pipe \
+              -I /tmp/mosquitto-1.3.5/lib \
+              -L "$RSDK/lib" \
+              -Wl,-t \
+              -Wl,-rpath-link,"$RSDK/lib" \
+              -Wl,-rpath,/usr/lib \
+              -o mqtt-test \
+              mqtt-test.c \
+              -lmosquitto
+            LINK_RC=$?
+            set -e
+            echo "Linker exit code: $LINK_RC"
+          else
+            log_tool_missing mips-linux-gcc
+            LINK_RC=127
+          fi
+
+          if [ -f mqtt-test ]; then
+            echo
+            echo "===== EXECUTABLE TYPE ====="
+            if command -v file >/dev/null 2>&1; then
+              file mqtt-test 2>&1 || echo "file failed for mqtt-test"
+            else
+              log_tool_missing file
+            fi
+
+            if command -v readelf >/dev/null 2>&1; then
+              echo
+              echo "===== EXECUTABLE ELF HEADER ====="
+              readelf -h mqtt-test 2>&1 || echo "readelf -h failed for mqtt-test"
+
+              echo
+              echo "===== EXECUTABLE ELF INTERPRETER ====="
+              readelf -l mqtt-test 2>&1 || echo "readelf -l failed for mqtt-test"
+
+              echo
+              echo "===== EXECUTABLE REQUIRED LIBRARIES ====="
+              readelf -d mqtt-test 2>&1 || echo "readelf -d failed for mqtt-test"
+
+              echo
+              echo "===== MOSQUITTO SYMBOL REFERENCES IN EXECUTABLE ====="
+              readelf --dyn-syms --wide mqtt-test 2>&1 \
+                | grep -i mosquitto \
+                || echo "No Mosquitto dynamic symbols found or readelf/grep failed"
+            else
+              log_tool_missing readelf
+            fi
+          else
+            echo "Executable mqtt-test was not produced; skipping executable inspection."
+          fi
+
+          if [ "$LINK_RC" -eq 0 ]; then
+            echo
+            echo "===== LINK SUCCEEDED ====="
+          else
+            echo
+            echo "===== LINK FAILED; DIAGNOSTICS COMPLETE ====="
+          fi
+
+          exit "$LINK_RC"
+
+      - name: Upload build results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mqtt-cross-build-v3
+          path: |
+            mqtt-build.log
+            mqtt-test
+          if-no-files-found: ignore
+          retention-days: 30

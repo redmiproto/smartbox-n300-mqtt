@@ -1,0 +1,122 @@
+name: Test Realtek RSDK with STAGING_DIR
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Install host dependencies
+        run: |
+          set -e
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y \
+            libcap-dev \
+            libc6:i386 \
+            zlib1g:i386 \
+            xz-utils \
+            file \
+            binutils \
+            curl
+
+      - name: Download Realtek RSDK
+        run: |
+          set -euo pipefail
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          URL="https://github.com/bol-van/build/raw/refs/heads/master/${DIR}.txz"
+
+          mkdir -p "$HOME/tools"
+          curl -fL --retry 3 "$URL" -o /tmp/rsdk.txz
+
+          xz -t /tmp/rsdk.txz
+          tar -xJf /tmp/rsdk.txz -C "$HOME/tools"
+
+          test -x "$HOME/tools/$DIR/bin/mips-linux-gcc"
+
+          echo "$HOME/tools/$DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Test compiler with STAGING_DIR
+        run: |
+          set -euo pipefail
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          RSDK="$HOME/tools/$DIR"
+          BIN="$RSDK/bin"
+
+          export PATH="$BIN:$PATH"
+          export STAGING_DIR="$RSDK"
+
+          {
+            echo "===== RSDK DIRECTORY ====="
+            echo "$RSDK"
+
+            echo
+            echo "===== STAGING_DIR ====="
+            echo "$STAGING_DIR"
+
+            echo
+            echo "===== DIRECTORY CONTENTS ====="
+            ls -la "$STAGING_DIR"
+
+            echo
+            echo "===== COMPILER TARGET ====="
+            mips-linux-gcc -dumpmachine
+
+            echo
+            echo "===== COMPILER VERSION ====="
+            mips-linux-gcc -v
+
+            echo
+            echo "===== TEST SOURCE ====="
+            cat > hello.c <<'EOF'
+          int main(void)
+          {
+              return 0;
+          }
+          EOF
+
+            echo
+            echo "===== COMPILE ====="
+            mips-linux-gcc \
+              -march=5281 \
+              -Os \
+              -pipe \
+              -o hello-mips \
+              hello.c
+
+            echo
+            echo "===== FILE TYPE ====="
+            file hello-mips
+
+            echo
+            echo "===== ELF HEADER ====="
+            readelf -h hello-mips
+
+            echo
+            echo "===== ELF INTERPRETER ====="
+            readelf -l hello-mips
+
+            echo
+            echo "===== REQUIRED LIBRARIES ====="
+            readelf -d hello-mips
+
+            echo
+            echo "===== TEST SUCCESSFUL ====="
+
+          } 2>&1 | tee rsdk-staging-test.log
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsdk-staging-test
+          path: |
+            rsdk-staging-test.log
+            hello-mips
+          if-no-files-found: ignore
+          retention-days: 30

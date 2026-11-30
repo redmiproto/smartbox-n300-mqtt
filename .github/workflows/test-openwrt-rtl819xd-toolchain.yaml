@@ -127,6 +127,7 @@ jobs:
           set -euxo pipefail
 
           GCC="$RSDK_ROOT/bin/mips-linux-gcc"
+          export STAGING_DIR="$GITHUB_WORKSPACE/openwrt/staging_dir"
           test -x "$GCC"
 
           cat > "$RUNNER_TEMP/abi-check.c" <<'EOF'

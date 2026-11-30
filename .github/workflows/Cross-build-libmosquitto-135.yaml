@@ -1,0 +1,626 @@
+name: Cross-build libmosquitto 1.3.5 with TLS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Install host runtime and diagnostic tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils \
+            ca-certificates \
+            curl \
+            file \
+            git \
+            libc6:i386 \
+            make \
+            perl \
+            tar \
+            xz-utils \
+            zlib1g:i386
+
+      - name: Download and verify RSDK tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          URL="https://github.com/bol-van/build/raw/refs/heads/master/${DIR}.txz"
+
+          mkdir -p "$HOME/tools"
+          curl -fL --retry 3 "$URL" -o /tmp/rsdk.txz
+          xz -t /tmp/rsdk.txz
+          tar -xJf /tmp/rsdk.txz -C "$HOME/tools"
+
+          RSDK="$HOME/tools/$DIR"
+          for tool in \
+            mips-linux-gcc \
+            mips-linux-ar \
+            mips-linux-ranlib \
+            mips-linux-nm \
+            mips-linux-readelf
+          do
+            test -x "$RSDK/bin/$tool"
+          done
+
+          {
+            echo "RSDK=$RSDK"
+            echo "TARGET_FLAGS=-march=5281 -mabi=32 -EB"
+          } >> "$GITHUB_ENV"
+
+          echo "$RSDK/bin" >> "$GITHUB_PATH"
+          {
+            echo "===== RSDK compiler target ====="
+            "$RSDK/bin/mips-linux-gcc" -dumpmachine
+            echo "===== RSDK compiler version ====="
+            "$RSDK/bin/mips-linux-gcc" --version
+            echo "===== RSDK binutils ====="
+            "$RSDK/bin/mips-linux-readelf" --version
+          } 2>&1 | tee "$GITHUB_WORKSPACE/rsdk-toolchain.log"
+
+      - name: Download exact source versions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$GITHUB_WORKSPACE/src"
+
+          curl -fL --retry 3 \
+            https://mosquitto.org/files/source/mosquitto-1.3.5.tar.gz \
+            -o "$GITHUB_WORKSPACE/src/mosquitto-1.3.5.tar.gz"
+
+          tar -xzf "$GITHUB_WORKSPACE/src/mosquitto-1.3.5.tar.gz" \
+            -C "$GITHUB_WORKSPACE/src"
+
+          test -f "$GITHUB_WORKSPACE/src/mosquitto-1.3.5/config.mk"
+          test -f "$GITHUB_WORKSPACE/src/mosquitto-1.3.5/lib/Makefile"
+          test -f "$GITHUB_WORKSPACE/src/mosquitto-1.3.5/lib/mosquitto.h"
+
+          curl -fL --retry 3 \
+            https://www.openssl.org/source/old/1.0.1/openssl-1.0.1j.tar.gz \
+            -o /tmp/openssl-1.0.1j.tar.gz
+
+          tar -xzf /tmp/openssl-1.0.1j.tar.gz \
+            -C "$GITHUB_WORKSPACE/src"
+
+          test -f "$GITHUB_WORKSPACE/src/openssl-1.0.1j/Configure"
+          test -f "$GITHUB_WORKSPACE/src/openssl-1.0.1j/Makefile.org"
+
+          {
+            echo "===== Mosquitto source archive ====="
+            echo "Version: 1.3.5"
+            echo "Source: https://mosquitto.org/files/source/mosquitto-1.3.5.tar.gz"
+            echo "===== OpenSSL source version marker ====="
+            grep -nE '1\.0\.1j|OPENSSL_VERSION' \
+              "$GITHUB_WORKSPACE/src/openssl-1.0.1j/README" \
+              "$GITHUB_WORKSPACE/src/openssl-1.0.1j/Makefile.org" \
+              | head -40
+          } 2>&1 | tee "$GITHUB_WORKSPACE/source-versions.log"
+
+      - name: Inspect Mosquitto 1.3.5 build rules
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$GITHUB_WORKSPACE/src/mosquitto-1.3.5"
+
+          {
+            echo "===== config.mk: requested build variables ====="
+            grep -nE \
+              'WITH_TLS|WITH_TLS_PSK|WITH_THREADING|WITH_SRV|WITH_SHARED_LIBRARIES|WITH_STATIC_LIBRARIES|SOVERSION' \
+              config.mk
+            echo "===== lib/Makefile: relevant rules ====="
+            grep -nE \
+              'WITH_TLS|WITH_THREADING|WITH_SRV|CROSS_COMPILE|libmosquitto\.so|SOVERSION|LOCAL_CPPFLAGS|LOCAL_CFLAGS|LOCAL_LDFLAGS|LOCAL_LIBADD' \
+              lib/Makefile
+          } 2>&1 | tee "$GITHUB_WORKSPACE/mosquitto-build-rules.log"
+
+          for variable in \
+            WITH_TLS \
+            WITH_TLS_PSK \
+            WITH_THREADING \
+            WITH_SRV \
+            WITH_SHARED_LIBRARIES \
+            WITH_STATIC_LIBRARIES
+          do
+            if ! grep -Eq \
+              "^[[:space:]]*${variable}[[:space:]]*[:?+]?=" \
+              config.mk
+            then
+              echo "Required variable not found in this source's config.mk: $variable"
+              exit 1
+            fi
+          done
+
+          if ! grep -Eq 'libmosquitto\.so\.\$?\{?SOVERSION' lib/Makefile
+          then
+            echo "Could not verify the shared-library target naming in lib/Makefile"
+            exit 1
+          fi
+
+          SOVERSION="$(
+            sed -nE \
+              's/^[[:space:]]*SOVERSION[[:space:]]*[:?+]?=[[:space:]]*([^[:space:]#]+).*/\1/p' \
+              config.mk \
+              | head -1
+          )"
+          if [ -z "$SOVERSION" ]; then
+            echo "SOVERSION was not found in config.mk"
+            exit 1
+          fi
+
+          echo "MOSQUITTO_SOVERSION=$SOVERSION" >> "$GITHUB_ENV"
+
+      - name: Configure and cross-build OpenSSL 1.0.1j
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OPENSSL_SRC="$GITHUB_WORKSPACE/src/openssl-1.0.1j"
+          STAGE="$GITHUB_WORKSPACE/staging/target"
+
+          mkdir -p "$STAGE"
+
+          cd "$OPENSSL_SRC"
+          if ! grep -q '"linux-mips32"' Configure; then
+            echo "OpenSSL 1.0.1j Configure does not contain the linux-mips32 target"
+            exit 1
+          fi
+
+          export CC="$RSDK/bin/mips-linux-gcc"
+          export AR="$RSDK/bin/mips-linux-ar"
+          export RANLIB="$RSDK/bin/mips-linux-ranlib"
+          export CFLAG="$TARGET_FLAGS"
+          export CFLAGS="$TARGET_FLAGS"
+          export CROSS_COMPILE="$RSDK/bin/mips-linux-"
+
+          ./Configure linux-mips32 \
+            --prefix=/usr \
+            --openssldir=/etc/ssl \
+            no-asm \
+            shared \
+            2>&1 | tee "$GITHUB_WORKSPACE/openssl-configure.log"
+
+          {
+            echo "===== Generated OpenSSL Makefile tool and flag settings ====="
+            grep -nE \
+              '^(CC|AR|RANLIB|CFLAG|CFLAGS|CROSS_COMPILE|INSTALLTOP|SHLIB_MAJOR|SHLIB_MINOR)[[:space:]]*=' \
+              Makefile
+          } 2>&1 | tee "$GITHUB_WORKSPACE/openssl-generated-makefile.log"
+
+          if ! grep -Fq "$RSDK/bin/mips-linux-gcc" Makefile; then
+            echo "Generated OpenSSL Makefile does not reference the RSDK compiler"
+            exit 1
+          fi
+
+          for flag in -march=5281 -mabi=32 -EB; do
+            if ! grep -Fq -- "$flag" Makefile; then
+              echo "OpenSSL generated Makefile is missing required flag: $flag"
+              exit 1
+            fi
+          done
+
+          make -n CC="$RSDK/bin/mips-linux-gcc" \
+            AR="$RSDK/bin/mips-linux-ar" \
+            RANLIB="$RSDK/bin/mips-linux-ranlib" \
+            2>&1 | tee "$GITHUB_WORKSPACE/openssl-make-dry-run.log"
+
+          make -j2 \
+            CC="$RSDK/bin/mips-linux-gcc" \
+            AR="$RSDK/bin/mips-linux-ar" \
+            RANLIB="$RSDK/bin/mips-linux-ranlib" \
+            2>&1 | tee "$GITHUB_WORKSPACE/openssl-build.log"
+
+          if ! grep -F "$RSDK/bin/mips-linux-gcc" \
+            "$GITHUB_WORKSPACE/openssl-build.log" >/dev/null
+          then
+            echo "OpenSSL build log does not show the RSDK compiler being invoked"
+            exit 1
+          fi
+
+          for flag in -march=5281 -mabi=32 -EB; do
+            if ! grep -F -- "$flag" \
+              "$GITHUB_WORKSPACE/openssl-build.log" >/dev/null
+            then
+              echo "OpenSSL compiler command log is missing required flag: $flag"
+              exit 1
+            fi
+          done
+
+          if grep -Eq '^install_sw([[:space:]]|:)' Makefile; then
+            make INSTALL_PREFIX="$STAGE" install_sw \
+              2>&1 | tee "$GITHUB_WORKSPACE/openssl-install.log"
+          else
+            make INSTALL_PREFIX="$STAGE" install \
+              2>&1 | tee "$GITHUB_WORKSPACE/openssl-install.log"
+          fi
+
+          test -f "$STAGE/usr/include/openssl/ssl.h"
+          test -f "$STAGE/usr/include/openssl/crypto.h"
+
+          find "$STAGE/usr/lib" -maxdepth 1 \
+            \( -name 'libssl.so*' -o -name 'libcrypto.so*' \) \
+            -print | sort \
+            | tee "$GITHUB_WORKSPACE/openssl-installed-libraries.txt"
+
+          test -n "$(find "$STAGE/usr/lib" -maxdepth 1 -name 'libssl.so*' -print -quit)"
+          test -n "$(find "$STAGE/usr/lib" -maxdepth 1 -name 'libcrypto.so*' -print -quit)"
+
+          echo "STAGE=$STAGE" >> "$GITHUB_ENV"
+
+      - name: Inspect OpenSSL target SONAMEs and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          : > "$GITHUB_WORKSPACE/openssl-elf.log"
+
+          while IFS= read -r path; do
+            [ -e "$path" ] || continue
+            [ -f "$path" ] || continue
+            {
+              echo
+              echo "===== $path ====="
+              file "$path"
+              "$RSDK/bin/mips-linux-readelf" -h "$path"
+              "$RSDK/bin/mips-linux-readelf" -d "$path"
+            } >> "$GITHUB_WORKSPACE/openssl-elf.log" 2>&1
+          done < "$GITHUB_WORKSPACE/openssl-installed-libraries.txt"
+
+          cat "$GITHUB_WORKSPACE/openssl-elf.log"
+
+          if grep -E 'x86-64|Intel 80386|ELF 64-bit LSB' \
+            "$GITHUB_WORKSPACE/openssl-elf.log"
+          then
+            echo "Host-architecture OpenSSL library found in target staging"
+            exit 1
+          fi
+
+          grep -E 'SONAME|NEEDED' \
+            "$GITHUB_WORKSPACE/openssl-elf.log" \
+            | tee "$GITHUB_WORKSPACE/openssl-sonames-needed.log"
+
+      - name: Build only libmosquitto with RSDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SRC="$GITHUB_WORKSPACE/src/mosquitto-1.3.5"
+          LIBDIR="$SRC/lib"
+          TARGET_NAME="libmosquitto.so.$MOSQUITTO_SOVERSION"
+          TARGET="$LIBDIR/$TARGET_NAME"
+
+          cd "$SRC"
+
+          export PKG_CONFIG_PATH=
+          export PKG_CONFIG_LIBDIR=
+          unset LD_LIBRARY_PATH
+
+          make -C lib -n "$TARGET_NAME" \
+            CROSS_COMPILE= \
+            CC="$RSDK/bin/mips-linux-gcc" \
+            AR="$RSDK/bin/mips-linux-ar" \
+            RANLIB="$RSDK/bin/mips-linux-ranlib" \
+            WITH_TLS=yes \
+            WITH_TLS_PSK=no \
+            WITH_THREADING=yes \
+            WITH_SRV=no \
+            WITH_SHARED_LIBRARIES=yes \
+            WITH_STATIC_LIBRARIES=no \
+            CPPFLAGS="-I$STAGE/usr/include" \
+            CFLAGS="-Os -march=5281 -mabi=32 -EB -fPIC" \
+            LDFLAGS="-L$STAGE/usr/lib -Wl,-rpath-link,$STAGE/usr/lib -Wl,-t" \
+            2>&1 | tee "$GITHUB_WORKSPACE/mosquitto-make-dry-run.log"
+
+          make -C lib clean \
+            CROSS_COMPILE= \
+            CC="$RSDK/bin/mips-linux-gcc" \
+            AR="$RSDK/bin/mips-linux-ar" \
+            RANLIB="$RSDK/bin/mips-linux-ranlib" \
+            2>&1 | tee "$GITHUB_WORKSPACE/mosquitto-clean.log"
+
+          make --trace -j1 -C lib "$TARGET_NAME" \
+            CROSS_COMPILE= \
+            CC="$RSDK/bin/mips-linux-gcc" \
+            AR="$RSDK/bin/mips-linux-ar" \
+            RANLIB="$RSDK/bin/mips-linux-ranlib" \
+            WITH_TLS=yes \
+            WITH_TLS_PSK=no \
+            WITH_THREADING=yes \
+            WITH_SRV=no \
+            WITH_SHARED_LIBRARIES=yes \
+            WITH_STATIC_LIBRARIES=no \
+            CPPFLAGS="-I$STAGE/usr/include" \
+            CFLAGS="-Os -march=5281 -mabi=32 -EB -fPIC" \
+            LDFLAGS="-L$STAGE/usr/lib -Wl,-rpath-link,$STAGE/usr/lib -Wl,-t" \
+            2>&1 | tee "$GITHUB_WORKSPACE/mosquitto-build.log"
+
+          test -s "$TARGET"
+
+          for tool in \
+            "$RSDK/bin/mips-linux-gcc" \
+            "$RSDK/bin/mips-linux-ar" \
+            "$RSDK/bin/mips-linux-ranlib"
+          do
+            if ! grep -F "$tool" "$GITHUB_WORKSPACE/mosquitto-build.log" >/dev/null
+            then
+              echo "Mosquitto build log does not show required RSDK tool: $tool"
+              exit 1
+            fi
+          done
+
+          if grep -E '(^|[[:space:]])(/usr/bin/)?(gcc|cc|clang)([[:space:]]|$)' \
+            "$GITHUB_WORKSPACE/mosquitto-build.log"
+          then
+            echo "Possible host compiler invocation found in Mosquitto build log"
+            exit 1
+          fi
+
+          install -D -m 755 "$TARGET" \
+            "$STAGE/usr/lib/libmosquitto.so.$MOSQUITTO_SOVERSION"
+
+          ln -sf "libmosquitto.so.$MOSQUITTO_SOVERSION" \
+            "$STAGE/usr/lib/libmosquitto.so"
+
+          install -D -m 644 "$LIBDIR/mosquitto.h" \
+            "$STAGE/usr/include/mosquitto.h"
+
+      - name: Verify target ELF ABI and Mosquitto API
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LIB="$STAGE/usr/lib/libmosquitto.so.$MOSQUITTO_SOVERSION"
+          RE="$RSDK/bin/mips-linux-readelf"
+          NM="$RSDK/bin/mips-linux-nm"
+
+          {
+            echo "===== file ====="
+            file "$LIB"
+            echo "===== ELF header ====="
+            "$RE" -h "$LIB"
+            echo "===== ELF attributes ====="
+            "$RE" -A "$LIB"
+            echo "===== dynamic section ====="
+            "$RE" -d "$LIB"
+            echo "===== dynamic symbols ====="
+            "$RE" --dyn-syms --wide "$LIB"
+            echo "===== RSDK nm exported symbols ====="
+            "$NM" -D --defined-only "$LIB"
+          } 2>&1 | tee "$GITHUB_WORKSPACE/libmosquitto-diagnostics.log"
+
+          "$RE" -h "$LIB" > "$GITHUB_WORKSPACE/libmosquitto-elf-header.txt"
+
+          grep -q 'ELF32' "$GITHUB_WORKSPACE/libmosquitto-diagnostics.log"
+          grep -qi 'big endian' "$GITHUB_WORKSPACE/libmosquitto-diagnostics.log"
+          grep -qi 'MIPS' "$GITHUB_WORKSPACE/libmosquitto-diagnostics.log"
+
+          if ! grep -Eqi 'o32|ABI: O32' \
+            "$GITHUB_WORKSPACE/libmosquitto-diagnostics.log"
+          then
+            echo "Could not confirm O32 ABI in ELF diagnostics"
+            exit 1
+          fi
+
+          "$NM" -D --defined-only "$LIB" \
+            > "$GITHUB_WORKSPACE/libmosquitto-symbols.txt" 2>&1
+
+          for symbol in \
+            mosquitto_lib_init \
+            mosquitto_new \
+            mosquitto_username_pw_set \
+            mosquitto_tls_set \
+            mosquitto_destroy \
+            mosquitto_lib_cleanup
+          do
+            if ! grep -E "[[:space:]]${symbol}$" \
+              "$GITHUB_WORKSPACE/libmosquitto-symbols.txt"
+            then
+              echo "Required Mosquitto API symbol is missing: $symbol"
+              exit 1
+            fi
+          done
+
+      - name: Build and link a C API test client
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LIB="$STAGE/usr/lib/libmosquitto.so.$MOSQUITTO_SOVERSION"
+
+          cat > "$GITHUB_WORKSPACE/mqtt-link-test.c" <<'EOF'
+          #include <mosquitto.h>
+
+          int main(void)
+          {
+              struct mosquitto *mosq;
+
+              if (mosquitto_lib_init() != MOSQ_ERR_SUCCESS) {
+                  return 1;
+              }
+
+              mosq = mosquitto_new("n300-link-test", true, 0);
+              if (!mosq) {
+                  mosquitto_lib_cleanup();
+                  return 2;
+              }
+
+              (void)mosquitto_username_pw_set(
+                  mosq,
+                  "n300",
+                  "compile-only-placeholder"
+              );
+
+              (void)mosquitto_tls_set(
+                  mosq,
+                  "/etc/ssl/certs/ca-certificates.crt",
+                  0,
+                  0,
+                  0,
+                  0
+              );
+
+              mosquitto_destroy(mosq);
+              mosquitto_lib_cleanup();
+              return 0;
+          }
+          EOF
+
+          "$RSDK/bin/mips-linux-gcc" \
+            -march=5281 \
+            -mabi=32 \
+            -EB \
+            -Os \
+            -I"$STAGE/usr/include" \
+            -L"$STAGE/usr/lib" \
+            -Wl,-rpath-link,"$STAGE/usr/lib" \
+            -Wl,-t \
+            -o "$GITHUB_WORKSPACE/mqtt-link-test" \
+            "$GITHUB_WORKSPACE/mqtt-link-test.c" \
+            -lmosquitto \
+            2>&1 | tee "$GITHUB_WORKSPACE/mqtt-link-test-linker.log"
+
+          test -s "$GITHUB_WORKSPACE/mqtt-link-test"
+
+          file "$GITHUB_WORKSPACE/mqtt-link-test" \
+            | tee "$GITHUB_WORKSPACE/mqtt-link-test-file.log"
+
+          "$RSDK/bin/mips-linux-readelf" -h \
+            "$GITHUB_WORKSPACE/mqtt-link-test" \
+            | tee "$GITHUB_WORKSPACE/mqtt-link-test-elf-header.log"
+
+          "$RSDK/bin/mips-linux-readelf" -d \
+            "$GITHUB_WORKSPACE/mqtt-link-test" \
+            | tee "$GITHUB_WORKSPACE/mqtt-link-test-needed.log"
+
+          if grep -E 'x86-64|Intel 80386|ELF 64-bit LSB' \
+            "$GITHUB_WORKSPACE/mqtt-link-test-file.log" \
+            "$GITHUB_WORKSPACE/mqtt-link-test-elf-header.log"
+          then
+            echo "Host-architecture output detected in test executable"
+            exit 1
+          fi
+
+          if grep -E 'lib(ssl|crypto)\.so' \
+            "$GITHUB_WORKSPACE/mqtt-link-test-linker.log" \
+            | grep -v "$STAGE/usr/lib/"
+          then
+            echo "Linker trace shows an OpenSSL library outside target staging"
+            exit 1
+          fi
+
+      - name: Verify staged dynamic dependency chain
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          {
+            for path in \
+              "$STAGE/usr/lib/libmosquitto.so.$MOSQUITTO_SOVERSION" \
+              "$STAGE/usr/lib"/libssl.so* \
+              "$STAGE/usr/lib"/libcrypto.so*
+            do
+              [ -f "$path" ] || continue
+              echo
+              echo "===== $path ====="
+              "$RSDK/bin/mips-linux-readelf" -d "$path"
+            done
+          } 2>&1 | tee "$GITHUB_WORKSPACE/dynamic-dependency-chain.log"
+
+          while IFS= read -r path; do
+            [ -f "$path" ] || continue
+            if file "$path" | grep -Eqi 'ELF'; then
+              desc="$(file "$path")"
+              echo "$desc"
+              echo "$desc" | grep -qi 'MIPS'
+              echo "$desc" | grep -Eqi 'MSB|big endian'
+              echo "$desc" | grep -q '32-bit'
+            fi
+          done < <(find "$STAGE/usr/lib" -type f -print)
+
+          if find "$STAGE" -type f -print0 \
+            | xargs -0 file \
+            | grep -Eqi 'x86-64|Intel 80386|ELF 64-bit LSB'
+          then
+            echo "Host Ubuntu ELF object found in target staging"
+            exit 1
+          fi
+
+      - name: Package target runtime files and diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$STAGE/BUILD-INFO.txt" <<'EOF'
+          Mosquitto source archive: mosquitto-1.3.5.tar.gz
+          Mosquitto source version: 1.3.5
+          OpenSSL source release: 1.0.1j
+          Toolchain: Realtek RSDK 4.6.4, mips-linux-gcc
+          Target flags: -march=5281 -mabi=32 -EB
+          Mosquitto TLS: enabled
+          Mosquitto TLS-PSK: disabled
+          Mosquitto SRV/c-ares: disabled
+          The archive contains target Mosquitto/OpenSSL libraries only.
+          Check runtime SONAMEs against the router firmware before deployment.
+          EOF
+
+          find "$STAGE/usr" -maxdepth 3 \( -type f -o -type l \) -print \
+            | sort \
+            | tee "$GITHUB_WORKSPACE/staged-files.log"
+
+          tar -C "$STAGE" \
+            -czf "$GITHUB_WORKSPACE/libmosquitto-1.3.5-smartbox-n300.tar.gz" \
+            BUILD-INFO.txt \
+            usr/include/mosquitto.h \
+            usr/lib/libmosquitto.so* \
+            usr/lib/libssl.so* \
+            usr/lib/libcrypto.so*
+
+          tar -tzf "$GITHUB_WORKSPACE/libmosquitto-1.3.5-smartbox-n300.tar.gz" \
+            | tee "$GITHUB_WORKSPACE/archive-contents.log"
+
+      - name: Upload build and diagnostic artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmosquitto-1.3.5-smartbox-n300
+          path: |
+            libmosquitto-1.3.5-smartbox-n300.tar.gz
+            rsdk-toolchain.log
+            source-versions.log
+            mosquitto-build-rules.log
+            openssl-configure.log
+            openssl-generated-makefile.log
+            openssl-make-dry-run.log
+            openssl-build.log
+            openssl-install.log
+            openssl-installed-libraries.txt
+            openssl-elf.log
+            openssl-sonames-needed.log
+            mosquitto-make-dry-run.log
+            mosquitto-clean.log
+            mosquitto-build.log
+            libmosquitto-diagnostics.log
+            libmosquitto-elf-header.txt
+            libmosquitto-symbols.txt
+            mqtt-link-test.c
+            mqtt-link-test-linker.log
+            mqtt-link-test-file.log
+            mqtt-link-test-elf-header.log
+            mqtt-link-test-needed.log
+            dynamic-dependency-chain.log
+            staged-files.log
+            archive-contents.log
+          if-no-files-found: warn
+          retention-days: 30

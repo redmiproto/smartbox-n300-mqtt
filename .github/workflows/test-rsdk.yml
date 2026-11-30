@@ -1,0 +1,121 @@
+name: Test Realtek RSDK 4.6.4
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Install host dependencies
+        run: |
+          set -e
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y \
+            libcap-dev \
+            libc6:i386 \
+            zlib1g:i386 \
+            xz-utils \
+            file \
+            binutils \
+            curl
+
+      - name: Download Realtek RSDK
+        run: |
+          set -euo pipefail
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          URL="https://github.com/bol-van/build/raw/refs/heads/master/${DIR}.txz"
+
+          mkdir -p "$HOME/tools"
+
+          curl -fL --retry 3 "$URL" -o /tmp/rsdk.txz
+
+          echo "Checking archive..."
+          xz -t /tmp/rsdk.txz
+
+          echo "Extracting RSDK..."
+          tar -xJf /tmp/rsdk.txz -C "$HOME/tools"
+
+          test -d "$HOME/tools/$DIR/bin"
+          test -x "$HOME/tools/$DIR/bin/mips-linux-gcc"
+
+          echo "$HOME/tools/$DIR/bin" >> "$GITHUB_PATH"
+
+          echo "RSDK successfully extracted."
+
+      - name: Verify compiler and build test program
+        run: |
+          set -euo pipefail
+
+          DIR=rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
+          BIN="$HOME/tools/$DIR/bin"
+
+          export PATH="$BIN:$PATH"
+
+          {
+            echo "===== COMPILER FILES ====="
+            ls -l "$BIN"/*gcc
+
+            echo
+            echo "===== COMPILER TARGET ====="
+            mips-linux-gcc -dumpmachine
+
+            echo
+            echo "===== COMPILER VERSION ====="
+            mips-linux-gcc -v
+
+            echo
+            echo "===== CREATE TEST SOURCE ====="
+
+            cat > hello.c <<'EOF'
+          int main(void)
+          {
+              return 0;
+          }
+          EOF
+
+            echo
+            echo "===== COMPILE FOR RLX5281 ====="
+
+            mips-linux-gcc \
+              -march=5281 \
+              -Os \
+              -pipe \
+              -o hello-mips \
+              hello.c
+
+            echo
+            echo "===== FILE TYPE ====="
+            file hello-mips
+
+            echo
+            echo "===== ELF HEADER ====="
+            readelf -h hello-mips
+
+            echo
+            echo "===== ELF INTERPRETER ====="
+            readelf -l hello-mips
+
+            echo
+            echo "===== REQUIRED LIBRARIES ====="
+            readelf -d hello-mips
+
+            echo
+            echo "===== TEST SUCCESSFUL ====="
+
+          } 2>&1 | tee rsdk-test.log
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: realtek-rsdk-test
+          path: |
+            rsdk-test.log
+            hello-mips
+          if-no-files-found: ignore
+          retention-days: 30

@@ -14,59 +14,120 @@ permissions:
 jobs:
   diagnose:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     env:
       OPENWRT_REPO: https://github.com/crackcraft/openwrt-RTL819xD.git
       RSDK_DIR: rsdk-4.6.4-5281-EB-3.10-0.9.33-m32ub-20141001
-      RSDK_URL_BASE: https://github.com/bol-van/build/raw/refs/heads/master
+      RSDK_REPO: https://github.com/bol-van/build.git
 
     steps:
       - name: Install host prerequisites
         shell: bash
         run: |
           set -euxo pipefail
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential bison flex gawk gettext git \
-            libncurses-dev libssl-dev python3 rsync \
-            unzip wget curl file xz-utils perl tar zlib1g-dev
 
-      - name: Clone OpenWrt RTL819xD
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            build-essential \
+            bison \
+            flex \
+            gawk \
+            gettext \
+            git \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            rsync \
+            unzip \
+            wget \
+            curl \
+            file \
+            xz-utils \
+            perl \
+            tar \
+            zlib1g-dev \
+            ca-certificates \
+            subversion \
+            patch \
+            diffutils
+
+          {
+            gcc --version
+            make --version
+            bash --version | head -1
+          } > host-versions.txt
+
+      - name: Clone and identify OpenWrt source
         shell: bash
         env:
           OPENWRT_REF: ${{ inputs.openwrt_ref }}
         run: |
           set -euxo pipefail
+
           git clone "$OPENWRT_REPO" openwrt
+
           git -C openwrt checkout "$OPENWRT_REF"
 
           {
-            echo "OpenWrt requested ref: $OPENWRT_REF"
-            echo "OpenWrt resolved commit: $(git -C openwrt rev-parse HEAD)"
-            echo "OpenWrt commit date: $(git -C openwrt show -s --format=%cI HEAD)"
-            echo "OpenWrt subject: $(git -C openwrt show -s --format=%s HEAD)"
+            echo "Repository: $OPENWRT_REPO"
+            echo "Requested ref: $OPENWRT_REF"
+            echo "Resolved commit: $(git -C openwrt rev-parse HEAD)"
+            echo "Commit date: $(git -C openwrt show -s --format=%cI HEAD)"
+            echo "Commit subject: $(git -C openwrt show -s --format=%s HEAD)"
           } | tee openwrt-revision.txt
 
-          grep -nE 'RELEASE|VERSION' \
-            openwrt/include/toplevel.mk \
-            openwrt/include/version.mk || true
+          test -f openwrt/toolchain/wrapper/Makefile
+          test -f openwrt/scripts/ext-toolchain.sh
+          test -f openwrt/rules.mk
+          test -f openwrt/rtk_deconfig/defconfig_rtl819xd
 
-          grep -nE \
-            'CONFIG_(EXTERNAL_TOOLCHAIN|TARGET_NAME|TOOLCHAIN_PREFIX|TOOLCHAIN_ROOT|TOOLCHAIN_LIBC|TOOLCHAIN_BIN_PATH|TOOLCHAIN_INC_PATH|TOOLCHAIN_LIB_PATH|TARGET_OPTIMIZATION)=' \
-            openwrt/rtk_deconfig/defconfig_rtl819xd \
-            | tee defconfig-toolchain-settings.txt
+          {
+            echo "=== Wrapper Makefile ==="
+            sed -n '1,100p' openwrt/toolchain/wrapper/Makefile
 
-      - name: Download and unpack RSDK
+            echo "=== External toolchain script ==="
+            grep -nE \
+              'probe_cc|wrap_bins|wrap_bin_cc|--wrap|--test' \
+              openwrt/scripts/ext-toolchain.sh
+
+            echo "=== TARGET_CC definitions ==="
+            grep -nE \
+              'TARGET_CROSS|TARGET_CC|TOOLCHAIN_ROOT_DIR|TARGET_PATH' \
+              openwrt/rules.mk
+          } | tee openwrt-source-analysis.txt
+
+      - name: Resolve and download pinned RSDK archive
         shell: bash
         run: |
           set -euxo pipefail
 
+          RSDK_COMMIT="$(
+            git ls-remote "$RSDK_REPO" refs/heads/master \
+              | awk 'NR == 1 {print $1}'
+          )"
+
+          test -n "$RSDK_COMMIT"
+
+          echo "RSDK_COMMIT=$RSDK_COMMIT" >> "$GITHUB_ENV"
+
           mkdir -p "$GITHUB_WORKSPACE/openwrt/staging_dir"
 
-          curl -fL \
-            "$RSDK_URL_BASE/$RSDK_DIR.txz" \
+          RSDK_URL="https://github.com/bol-van/build/raw/$RSDK_COMMIT/$RSDK_DIR.txz"
+
+          curl -fL "$RSDK_URL" \
             -o "$RUNNER_TEMP/$RSDK_DIR.txz"
+
+          sha256sum "$RUNNER_TEMP/$RSDK_DIR.txz" \
+            | tee rsdk-archive-sha256.txt
+
+          {
+            echo "RSDK repository: $RSDK_REPO"
+            echo "RSDK commit: $RSDK_COMMIT"
+            echo "Archive: $RSDK_DIR.txz"
+            echo "URL: $RSDK_URL"
+          } | tee rsdk-revision.txt
 
           tar -tJf "$RUNNER_TEMP/$RSDK_DIR.txz" \
             | sed -n '1,40p' \
@@ -75,12 +136,14 @@ jobs:
           tar -xJf "$RUNNER_TEMP/$RSDK_DIR.txz" \
             -C "$GITHUB_WORKSPACE/openwrt/staging_dir"
 
-          test -d "$GITHUB_WORKSPACE/openwrt/staging_dir/$RSDK_DIR"
+          RSDK_ROOT="$GITHUB_WORKSPACE/openwrt/staging_dir/$RSDK_DIR"
 
-          echo "RSDK_ROOT=$GITHUB_WORKSPACE/openwrt/staging_dir/$RSDK_DIR" \
-            >> "$GITHUB_ENV"
+          test -d "$RSDK_ROOT"
+          test -d "$RSDK_ROOT/bin"
 
-      - name: Inspect RSDK executable names and runtime
+          echo "RSDK_ROOT=$RSDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Detect actual RSDK compiler and prefix
         shell: bash
         run: |
           set -euxo pipefail
@@ -89,81 +152,152 @@ jobs:
             echo "=== RSDK bin directory ==="
             ls -la "$RSDK_ROOT/bin"
 
-            echo "=== expected OpenWrt prefix: rsdk-linux- ==="
+            echo "=== Search for compiler using OpenWrt detection rules ==="
 
-            for tool in gcc ar ranlib nm readelf strip; do
-              if [ -x "$RSDK_ROOT/bin/rsdk-linux-$tool" ]; then
-                echo "FOUND rsdk-linux-$tool"
-              else
-                echo "MISSING rsdk-linux-$tool"
-              fi
+            SELECTED_CC=""
+
+            for dir in bin usr/bin usr/local/bin; do
+              for candidate in "$RSDK_ROOT/$dir/"*-*cc*; do
+                if [ -x "$candidate" ] && [ ! -h "$candidate" ]; then
+                  SELECTED_CC="$candidate"
+                  break 2
+                fi
+              done
             done
 
-            echo "=== known RSDK prefix: mips-linux- ==="
-
-            for tool in gcc ar ranlib nm readelf strip; do
-              if [ -x "$RSDK_ROOT/bin/mips-linux-$tool" ]; then
-                echo "FOUND mips-linux-$tool"
-              else
-                echo "MISSING mips-linux-$tool"
-              fi
-            done
-
-            echo "=== compiler runtime dependencies ==="
-
-            if [ -x "$RSDK_ROOT/bin/mips-linux-gcc" ]; then
-              file "$RSDK_ROOT/bin/mips-linux-gcc"
-              ldd "$RSDK_ROOT/bin/mips-linux-gcc" || true
-
-              "$RSDK_ROOT/bin/mips-linux-gcc" -dumpmachine
-              "$RSDK_ROOT/bin/mips-linux-gcc" --version | head -3
+            if [ -z "$SELECTED_CC" ]; then
+              echo "No executable cross compiler found."
+              exit 1
             fi
+
+            CC_NAME="${SELECTED_CC##*/}"
+            RSDK_PREFIX="${CC_NAME%-*}-"
+
+            echo "Selected compiler: $SELECTED_CC"
+            echo "Compiler basename: $CC_NAME"
+            echo "Detected prefix: $RSDK_PREFIX"
+
+            DUMPMACHINE="$("$SELECTED_CC" -dumpmachine)"
+
+            echo "Compiler target: $DUMPMACHINE"
+
+            case "$DUMPMACHINE" in
+              *mips*) ;;
+              *)
+                echo "Unexpected compiler architecture."
+                exit 1
+                ;;
+            esac
+
+            case "$RSDK_PREFIX" in
+              mips*-*) ;;
+              *)
+                echo "Unexpected compiler prefix: $RSDK_PREFIX"
+                exit 1
+                ;;
+            esac
+
+            echo "=== Compiler version ==="
+            "$SELECTED_CC" --version | sed -n '1,3p'
+
+            echo "=== Compiler executable ==="
+            file "$SELECTED_CC"
+            ldd "$SELECTED_CC" || true
+
+            echo "=== Available compiler tools ==="
+
+            for tool in gcc g++ cpp ar as ld nm ranlib strip objcopy objdump size; do
+              if [ -x "$RSDK_ROOT/bin/$RSDK_PREFIX$tool" ]; then
+                echo "FOUND $RSDK_PREFIX$tool"
+              else
+                echo "MISSING $RSDK_PREFIX$tool"
+              fi
+            done
+
+            echo "=== Export detected prefix ==="
+
+            echo "RSDK_PREFIX=$RSDK_PREFIX" >> "$GITHUB_ENV"
+            echo "RSDK_GCC=$SELECTED_CC" >> "$GITHUB_ENV"
 
           } 2>&1 | tee rsdk-tools.log
 
-      - name: Test the actual RSDK compiler output
+      - name: Test original RSDK compiler
         shell: bash
         run: |
           set -euxo pipefail
 
-          GCC="$RSDK_ROOT/bin/mips-linux-gcc"
           export STAGING_DIR="$GITHUB_WORKSPACE/openwrt/staging_dir"
-          test -x "$GCC"
 
-          cat > "$RUNNER_TEMP/abi-check.c" <<'EOF'
-          int main(void) { return 0; }
+          cat > "$RUNNER_TEMP/rsdk-check.c" <<'EOF'
+          int main(void)
+          {
+              return 0;
+          }
           EOF
 
-          "$GCC" \
+          "$RSDK_GCC" \
             -Os \
+            -pipe \
             -march=5281 \
-            -mabi=32 \
-            -EB \
-            "$RUNNER_TEMP/abi-check.c" \
-            -o "$RUNNER_TEMP/abi-check.elf"
+            "$RUNNER_TEMP/rsdk-check.c" \
+            -o "$RUNNER_TEMP/rsdk-check.elf"
 
-          file "$RUNNER_TEMP/abi-check.elf" \
+          file "$RUNNER_TEMP/rsdk-check.elf" \
             | tee rsdk-elf-file.txt
 
-          readelf -h "$RUNNER_TEMP/abi-check.elf" \
+          readelf -h "$RUNNER_TEMP/rsdk-check.elf" \
             | tee rsdk-elf-header.txt
 
-          readelf -h "$RUNNER_TEMP/abi-check.elf" \
+          readelf -l "$RUNNER_TEMP/rsdk-check.elf" \
+            | tee rsdk-elf-program-headers.txt
+
+          readelf -A "$RUNNER_TEMP/rsdk-check.elf" \
+            | tee rsdk-elf-attributes.txt
+
+          readelf -h "$RUNNER_TEMP/rsdk-check.elf" \
             | grep -q 'Class:.*ELF32'
 
-          readelf -h "$RUNNER_TEMP/abi-check.elf" \
+          readelf -h "$RUNNER_TEMP/rsdk-check.elf" \
             | grep -q 'Data:.*big endian'
 
-          readelf -h "$RUNNER_TEMP/abi-check.elf" \
+          readelf -h "$RUNNER_TEMP/rsdk-check.elf" \
             | grep -q 'Machine:.*MIPS'
 
-      - name: Prepare OpenWrt configuration
+          readelf -h "$RUNNER_TEMP/rsdk-check.elf" \
+            | grep -qi 'Flags:.*o32'
+
+          readelf -l "$RUNNER_TEMP/rsdk-check.elf" \
+            | grep -q '/lib/ld-uClibc.so.0'
+
+      - name: Configure OpenWrt external toolchain
         shell: bash
         working-directory: openwrt
         run: |
           set -euxo pipefail
 
           cp rtk_deconfig/defconfig_rtl819xd .config
+
+          echo "=== Original toolchain settings ==="
+
+          grep -E \
+            '^CONFIG_(EXTERNAL_TOOLCHAIN|TARGET_NAME|TOOLCHAIN_PREFIX|TOOLCHAIN_ROOT|TOOLCHAIN_LIBC|TOOLCHAIN_BIN_PATH|TOOLCHAIN_INC_PATH|TOOLCHAIN_LIB_PATH|TARGET_OPTIMIZATION)=' \
+            .config \
+            | tee "$GITHUB_WORKSPACE/openwrt-original-config.txt"
+
+          echo "=== Correct prefix based on actual RSDK compiler ==="
+
+          sed -i \
+            "s|^CONFIG_TOOLCHAIN_PREFIX=.*|CONFIG_TOOLCHAIN_PREFIX=\"$RSDK_PREFIX\"|" \
+            .config
+
+          sed -i \
+            "s|^CONFIG_TOOLCHAIN_ROOT=.*|CONFIG_TOOLCHAIN_ROOT=\"$RSDK_ROOT/\"|" \
+            .config
+
+          grep -E \
+            '^CONFIG_(EXTERNAL_TOOLCHAIN|TARGET_NAME|TOOLCHAIN_PREFIX|TOOLCHAIN_ROOT|TOOLCHAIN_LIBC|TOOLCHAIN_BIN_PATH|TOOLCHAIN_INC_PATH|TOOLCHAIN_LIB_PATH|TARGET_OPTIMIZATION)=' \
+            .config \
+            | tee "$GITHUB_WORKSPACE/openwrt-adjusted-config.txt"
 
           make defconfig V=s \
             2>&1 | tee "$GITHUB_WORKSPACE/openwrt-defconfig.log"
@@ -173,7 +307,17 @@ jobs:
             .config \
             | tee "$GITHUB_WORKSPACE/openwrt-final-config.txt"
 
-      - name: Inspect OpenWrt tool variables without building packages
+          test "$(sed -n 's/^CONFIG_TOOLCHAIN_PREFIX="\(.*\)"/\1/p' .config)" = "$RSDK_PREFIX"
+
+          test "$(sed -n 's/^CONFIG_EXTERNAL_TOOLCHAIN=//p' .config)" = "y"
+
+          TARGET_NAME="$(sed -n 's/^CONFIG_TARGET_NAME="\(.*\)"/\1/p' .config)"
+
+          test -n "$TARGET_NAME"
+
+          echo "TARGET_NAME=$TARGET_NAME" >> "$GITHUB_ENV"
+
+      - name: Inspect OpenWrt compiler configuration
         shell: bash
         working-directory: openwrt
         run: |
@@ -183,67 +327,191 @@ jobs:
             > "$GITHUB_WORKSPACE/openwrt-make-database.txt" 2>&1 || true
 
           {
-            echo "=== toolchain configuration ==="
+            echo "=== OpenWrt compiler configuration ==="
 
             grep -E \
-              '^(CONFIG_(EXTERNAL_TOOLCHAIN|TARGET_NAME|TOOLCHAIN_PREFIX|TOOLCHAIN_ROOT|TOOLCHAIN_LIBC)|TARGET_(CC|AR|RANLIB|CFLAGS|CPPFLAGS|LDFLAGS))[[:space:]:?+]*[=:]' \
+              '^(TARGET_CROSS|TARGET_CC|TARGET_AR|TARGET_RANLIB|TARGET_CFLAGS|TARGET_CPPFLAGS|TARGET_LDFLAGS)[[:space:]:?+]*[=:]' \
               "$GITHUB_WORKSPACE/openwrt-make-database.txt" || true
 
-            echo "=== relevant rules.mk definitions ==="
+            echo "=== Relevant rules.mk definitions ==="
 
             grep -nE \
-              'TARGET_CONFIGURE_OPTS|TARGET_CC|TARGET_AR|TARGET_RANLIB|TARGET_CFLAGS|TARGET_CPPFLAGS|TARGET_LDFLAGS|TOOLCHAIN_PREFIX|TOOLCHAIN_ROOT' \
-              rules.mk \
-              include/package-defaults.mk \
-              toolchain/wrapper/Makefile || true
+              'TARGET_CROSS|TARGET_CC|TARGET_AR|TARGET_RANLIB|TARGET_PATH|TOOLCHAIN_ROOT_DIR' \
+              rules.mk
 
-            echo "=== expected compiler paths from .config ==="
+            echo "=== Resolved target compiler ==="
 
-            PREFIX="$(sed -n 's/^CONFIG_TOOLCHAIN_PREFIX="\(.*\)"/\1/p' .config)"
-            ROOT="$(sed -n 's/^CONFIG_TOOLCHAIN_ROOT="\(.*\)"/\1/p' .config)"
-
-            echo "TOOLCHAIN_PREFIX=$PREFIX"
-            echo "TOOLCHAIN_ROOT=$ROOT"
-
-            echo "Resolved expected compiler:"
-            echo "$GITHUB_WORKSPACE/openwrt/staging_dir/$RSDK_DIR/bin/${PREFIX}gcc"
-
-            if [ -x "$GITHUB_WORKSPACE/openwrt/staging_dir/$RSDK_DIR/bin/${PREFIX}gcc" ]; then
-              echo "Expected OpenWrt compiler exists."
-            else
-              echo "Expected OpenWrt compiler is MISSING."
-            fi
+            echo "Prefix: $RSDK_PREFIX"
+            echo "Compiler: ${RSDK_PREFIX}gcc"
+            echo "Target name: $TARGET_NAME"
+            echo "RSDK root: $RSDK_ROOT"
 
           } 2>&1 | tee "$GITHUB_WORKSPACE/openwrt-toolchain-analysis.log"
+
+      - name: Install OpenWrt external toolchain wrappers
+        shell: bash
+        working-directory: openwrt
+        run: |
+          set -euxo pipefail
+
+          echo "=== Run native OpenWrt wrapper installation ==="
+
+          make toolchain/wrapper/install V=s \
+            2>&1 | tee "$GITHUB_WORKSPACE/openwrt-wrapper-build.log"
+
+          TOOLCHAIN_DIR="$GITHUB_WORKSPACE/openwrt/staging_dir/toolchain-$TARGET_NAME"
+
+          TOOLCHAIN_BIN="$TOOLCHAIN_DIR/bin"
+
+          test -d "$TOOLCHAIN_BIN"
+
+          echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_BIN=$TOOLCHAIN_BIN" >> "$GITHUB_ENV"
+
+          echo "=== Generated wrapper files ==="
+
+          find "$TOOLCHAIN_BIN" \
+            -maxdepth 1 \
+            -type f \
+            -executable \
+            -printf '%f\n' \
+            | sort \
+            | tee "$GITHUB_WORKSPACE/openwrt-generated-wrappers.txt"
+
+          echo "=== Check required wrappers ==="
+
+          for tool in gcc ar ranlib ld nm strip; do
+            test -x "$TOOLCHAIN_BIN/$RSDK_PREFIX$tool"
+          done
+
+      - name: Compile and link through OpenWrt TARGET_CC wrapper
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          TARGET_CC_NAME="${RSDK_PREFIX}gcc"
+
+          WRAPPER_CC="$TOOLCHAIN_BIN/$TARGET_CC_NAME"
+
+          test -x "$WRAPPER_CC"
+
+          TARGET_STAGING="$GITHUB_WORKSPACE/openwrt/staging_dir/target-$TARGET_NAME"
+
+          mkdir -p "$TARGET_STAGING"
+
+          export STAGING_DIR="$TARGET_STAGING"
+
+          export PATH="$TOOLCHAIN_BIN:$RSDK_ROOT/bin:$PATH"
+
+          {
+            echo "=== OpenWrt TARGET_CC ==="
+            echo "$TARGET_CC_NAME"
+
+            echo "=== Resolved wrapper ==="
+            command -v "$TARGET_CC_NAME"
+
+            echo "=== Wrapper file ==="
+            file "$WRAPPER_CC"
+
+            echo "=== Compiler version ==="
+            "$WRAPPER_CC" --version | sed -n '1,3p'
+
+            echo "=== Compiler target ==="
+            "$WRAPPER_CC" -dumpmachine
+
+          } 2>&1 | tee openwrt-wrapper-compiler.log
+
+          cat > "$RUNNER_TEMP/openwrt-wrapper-check.c" <<'EOF'
+          int main(void)
+          {
+              return 0;
+          }
+          EOF
+
+          "$WRAPPER_CC" \
+            -Os \
+            -pipe \
+            -march=5281 \
+            "$RUNNER_TEMP/openwrt-wrapper-check.c" \
+            -o "$RUNNER_TEMP/openwrt-wrapper-check.elf"
+
+          file "$RUNNER_TEMP/openwrt-wrapper-check.elf" \
+            | tee openwrt-wrapper-elf-file.txt
+
+          readelf -h "$RUNNER_TEMP/openwrt-wrapper-check.elf" \
+            | tee openwrt-wrapper-elf-header.txt
+
+          readelf -l "$RUNNER_TEMP/openwrt-wrapper-check.elf" \
+            | tee openwrt-wrapper-elf-program-headers.txt
+
+          readelf -A "$RUNNER_TEMP/openwrt-wrapper-check.elf" \
+            | tee openwrt-wrapper-elf-attributes.txt
+
+          readelf -h "$RUNNER_TEMP/openwrt-wrapper-check.elf" \
+            | grep -q 'Class:.*ELF32'
+
+          readelf -h "$RUNNER_TEMP/openwrt-wrapper-check.elf" \
+            | grep -q 'Data:.*big endian'
+
+          readelf -h "$RUNNER_TEMP/openwrt-wrapper-check.elf" \
+            | grep -q 'Machine:.*MIPS'
+
+          readelf -h "$RUNNER_TEMP/openwrt-wrapper-check.elf" \
+            | grep -qi 'Flags:.*o32'
+
+          readelf -l "$RUNNER_TEMP/openwrt-wrapper-check.elf" \
+            | grep -q '/lib/ld-uClibc.so.0'
 
       - name: Save diagnostic summary
         if: always()
         shell: bash
         run: |
           {
-            echo "OpenWrt RTL819xD toolchain diagnostic"
-            echo "Workflow did not build the kernel, firmware, or Mosquitto."
-            echo "The requested OpenWrt ref and resolved commit are in openwrt-revision.txt."
-            echo "RSDK compiler ABI test is in rsdk-elf-header.txt."
-            echo "OpenWrt config and toolchain analysis are in openwrt-final-config.txt and openwrt-toolchain-analysis.log."
+            echo "OpenWrt RTL819xD external toolchain diagnostic"
+            echo
+            echo "OpenWrt commit: see openwrt-revision.txt"
+            echo "RSDK commit: see rsdk-revision.txt"
+            echo "RSDK archive hash: see rsdk-archive-sha256.txt"
+            echo "Detected compiler prefix: ${RSDK_PREFIX:-not detected}"
+            echo "OpenWrt target name: ${TARGET_NAME:-not configured}"
+            echo
+            echo "No firmware, kernel, or Mosquitto build was performed."
+            echo
+            echo "Wrapper installation log: openwrt-wrapper-build.log"
+            echo "Wrapper compiler log: openwrt-wrapper-compiler.log"
+            echo "ELF verification: openwrt-wrapper-elf-header.txt"
           } > diagnostic-summary.txt
 
-      - name: Upload diagnostic logs
+      - name: Upload diagnostic artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: openwrt-rtl819xd-toolchain-diagnostics
+          name: openwrt-rtl819xd-complete-toolchain-diagnostics
           path: |
+            host-versions.txt
             openwrt-revision.txt
-            defconfig-toolchain-settings.txt
+            openwrt-source-analysis.txt
+            rsdk-revision.txt
+            rsdk-archive-sha256.txt
             rsdk-archive-layout.txt
             rsdk-tools.log
             rsdk-elf-file.txt
             rsdk-elf-header.txt
-            openwrt-defconfig.log
+            rsdk-elf-program-headers.txt
+            rsdk-elf-attributes.txt
+            openwrt-original-config.txt
+            openwrt-adjusted-config.txt
             openwrt-final-config.txt
+            openwrt-defconfig.log
             openwrt-make-database.txt
             openwrt-toolchain-analysis.log
+            openwrt-wrapper-build.log
+            openwrt-generated-wrappers.txt
+            openwrt-wrapper-compiler.log
+            openwrt-wrapper-elf-file.txt
+            openwrt-wrapper-elf-header.txt
+            openwrt-wrapper-elf-program-headers.txt
+            openwrt-wrapper-elf-attributes.txt
             diagnostic-summary.txt
           if-no-files-found: warn
           retention-days: 14
